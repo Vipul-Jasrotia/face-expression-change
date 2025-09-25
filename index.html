@@ -1,0 +1,240 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Mood-based Theme Changer</title>
+
+<!-- Load face-api.js -->
+<script defer src="https://unpkg.com/face-api.js@0.22.2/dist/face-api.min.js"></script>
+
+<style>
+  :root{
+    --bg: #ffffff;
+    --text: #111111;
+    --accent: #4f46e5;
+    --muted: #f3f4f6;
+    --transition-duration: 600ms;
+  }
+
+  html,body{height:100%; margin:0; font-family:system-ui,Segoe UI,Roboto,Helvetica,Arial;}
+  body{
+    background: linear-gradient(135deg,var(--bg),var(--muted));
+    color:var(--text);
+    transition: background var(--transition-duration) ease, color var(--transition-duration) ease;
+    display:flex;
+    align-items:center;
+    justify-content:center;
+    gap:2rem;
+    padding:2rem;
+  }
+
+  .card{
+    width:960px;
+    max-width:94vw;
+    background: rgba(255,255,255,0.6);
+    border-radius:16px;
+    padding:18px;
+    box-shadow: 0 10px 30px rgba(0,0,0,0.12);
+    backdrop-filter: blur(6px);
+  }
+
+  header{display:flex;gap:16px; align-items:center; justify-content:space-between;}
+  h1{margin:0; font-size:1.2rem;}
+  p{margin:6px 0 0 0; color:rgba(0,0,0,0.6);}
+
+  .controls{display:flex; gap:12px; align-items:center; margin-top:12px;}
+  button, .toggle { padding:8px 12px; border-radius:8px; border:1px solid rgba(0,0,0,0.08); background:white; cursor:pointer;}
+  .small { font-size:0.9rem; }
+
+  .preview {
+    display:flex;
+    gap:14px;
+    margin-top:16px;
+    align-items:flex-start;
+  }
+  video#webcam{
+    width:320px;
+    height:240px;
+    border-radius:10px;
+    object-fit:cover;
+    background:#111;
+    transform:translateZ(0);
+  }
+
+  .info{
+    flex:1;
+  }
+
+  .mood-badge{
+    margin-top:8px;
+    padding:8px 10px;
+    display:inline-block;
+    border-radius:999px;
+    font-weight:600;
+    background:rgba(0,0,0,0.06);
+  }
+
+  /* THEME STYLES */
+  .theme-vibrant { --bg: #fff8e1; --muted: #fff3b0; --text:#1b1b1b; --accent:#ff6b6b; }
+  .theme-pastel { --bg: #f7f2ff; --muted:#efeaff; --text:#242424; --accent:#8b5cf6; }
+  .theme-muted { --bg:#f8fafc; --muted:#eef2f7; --text:#0f172a; --accent:#2563eb; }
+  .theme-contrast { --bg:#0f172a; --muted:#0b1220; --text:#e6eef8; --accent:#ef4444; }
+  .theme-playful { --bg: linear-gradient(135deg,#e0f7ff,#fff0f6); --muted:#ffd6e0; --text:#071133; --accent:#06b6d4; }
+
+  footer{margin-top:16px; font-size:0.85rem; color:rgba(0,0,0,0.6);}
+</style>
+</head>
+<body>
+  <div class="card" id="app">
+    <header>
+      <div>
+        <h1>Mood-based Theme Changer</h1>
+        <p>Detects your facial expression and updates the site theme automatically.</p>
+      </div>
+      <div class="controls">
+        <button id="startBtn" class="small">Start Webcam</button>
+        <button id="stopBtn" class="small" disabled>Stop Webcam</button>
+        <label class="small">
+          <input type="checkbox" id="autoToggle" checked />
+          Auto theme
+        </label>
+      </div>
+    </header>
+
+    <div class="preview">
+      <video id="webcam" autoplay muted playsinline></video>
+      <div class="info">
+        <div>Detected mood: <span class="mood-badge" id="mood">—</span></div>
+        <div id="probabilities" style="margin-top:10px; font-size:0.9rem; color:rgba(0,0,0,0.7)"></div>
+      </div>
+    </div>
+
+    <footer>
+      <strong>Privacy:</strong> Video is processed locally in the browser. Models are loaded from the `models/` directory relative to this file.
+    </footer>
+  </div>
+
+<script>
+const MODEL_URL = './models'; // folder with models next to index.html
+const video = document.getElementById('webcam');
+const startBtn = document.getElementById('startBtn');
+const stopBtn = document.getElementById('stopBtn');
+const autoToggle = document.getElementById('autoToggle');
+const moodBadge = document.getElementById('mood');
+const probsDiv = document.getElementById('probabilities');
+let stream = null;
+let detectionInterval = null;
+let smoothingQueue = [];
+const SMOOTHING_LENGTH = 5;
+
+const EXPRESSION_THEME_MAP = {
+  happy: 'theme-vibrant',
+  sad: 'theme-pastel',
+  neutral: 'theme-muted',
+  angry: 'theme-contrast',
+  fearful: 'theme-pastel',
+  disgusted: 'theme-contrast',
+  surprised: 'theme-playful'
+};
+
+function applyThemeClass(themeClass){
+  document.documentElement.classList.forEach(cls => {
+    if (cls.startsWith('theme-')) document.documentElement.classList.remove(cls);
+  });
+  // adding theme/colour of expression
+  if(themeClass) document.documentElement.classList.add(themeClass);
+}
+
+function showProbs(probabilities){
+  // calculating expression percantage
+  const lines = Object.entries(probabilities)
+  // make strings in percentage
+    .map(([k,v]) => `${k}: ${(v*100).toFixed(1)}%`)
+  // sort by percentage
+    .sort((a,b) => parseFloat(b.split(':')[1]) - parseFloat(a.split(':')[1]));
+  probsDiv.innerHTML = lines.join('<br>');
+}
+
+function smoothLabel(label){
+  smoothingQueue.push(label);
+  // frequency remove first element
+  if (smoothingQueue.length > SMOOTHING_LENGTH) smoothingQueue.shift();
+  //frequency result
+  const freq = {};
+  smoothingQueue.forEach(l => freq[l] = (freq[l] || 0) + 1);
+  // gives frequency with the highest count
+  return Object.keys(freq).reduce((a,b) => freq[a] >= freq[b] ? a : b);
+}
+
+async function loadModels() {
+  try {
+    // finds the face location in webcam
+    await faceapi.nets.tinyFaceDetector.loadFromUri(MODEL_URL);
+    // loads the face emotion model
+    await faceapi.nets.faceExpressionNet.loadFromUri(MODEL_URL);
+    console.log("Models loaded successfully");
+  } catch (e) {
+    console.error("Failed to load face-api models:", e);
+  }
+}
+
+async function startWebcam(){
+  await loadModels(); // function calling
+  try {
+    // ask browser use your webcam
+    stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480 }, audio:true });
+    video.srcObject = stream;
+    startBtn.disabled = true;
+    stopBtn.disabled = false;
+    runDetectionLoop(); //check emotions and face in every 500ms
+  } catch (err) {
+    console.error('getUserMedia error:', err);
+  }
+}
+
+// shut down camera and expression
+function stopWebcam(){
+  if (detectionInterval) clearInterval(detectionInterval);
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  video.srcObject = null;
+  startBtn.disabled = false;
+  stopBtn.disabled = true;
+  moodBadge.textContent = '—';
+  probsDiv.textContent = '';
+}
+
+function runDetectionLoop(){
+  // checking webcam feed
+  detectionInterval = setInterval(async () => {
+    // run only if autoToogle is on and video frames
+    if (!autoToggle.checked || video.readyState < 2) return;
+    try {
+      // webcacam fast processing & model thinks eg 70% sure
+      const options = new faceapi.TinyFaceDetectorOptions({ inputSize: 160, scoreThreshold: 0.5 });
+      // decting x,y,width,height and face expression
+      const result = await faceapi.detectSingleFace(video, options).withFaceExpressions();
+
+      if (result && result.expressions){
+        const expressions = result.expressions;
+        showProbs(expressions);
+        // array of key values pair
+        const sorted = Object.entries(expressions).sort((a,b) => b[1] - a[1]);
+        const [topLabel] = sorted[0];
+        const smoothed = smoothLabel(topLabel);
+        // change the mood badge
+        moodBadge.textContent = `${smoothed}`;
+        applyThemeClass(EXPRESSION_THEME_MAP[smoothed] || 'theme-muted');
+      } else {
+        moodBadge.textContent = 'no face';
+        probsDiv.textContent = '';
+      }
+    } catch (err){ console.error('detection error:', err); }
+  }, 500);
+}
+
+startBtn.addEventListener('click', startWebcam);
+stopBtn.addEventListener('click', stopWebcam);
+</script>
+</body>
+</html>
